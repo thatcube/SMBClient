@@ -305,13 +305,16 @@ public class Session {
       name: "srvsvc"
     )
 
-    try await session.bind(fileId: createResponse.fileId)
-    let ioCtlResponse = try await session.netShareEnum(fileId: createResponse.fileId)
-
-    let rpcResponse = DCERPC.Response(data: ioCtlResponse.buffer)
-    let netShareEnumResponse = NetShareEnumResponse(data: rpcResponse.stub)
-
-    let shares = netShareEnumResponse.shareInfo1.shareInfo
+    let shares: [NetShareEnumResponse.ShareInfo1]
+    do {
+      try await session.bind(fileId: createResponse.fileId)
+      let ioCtlResponse = try await session.netShareEnum(fileId: createResponse.fileId)
+      let rpcResponse = try DCERPC.Response(data: ioCtlResponse.buffer)
+      shares = try NetShareEnumResponse(data: rpcResponse.stub).shares
+    } catch {
+      try? await session.close(fileId: createResponse.fileId)
+      throw error
+    }
 
     try await session.close(fileId: createResponse.fileId)
 
@@ -325,7 +328,7 @@ public class Session {
         type.insert(.temporary)
       }
 
-      return Share(name: $0.name.value, comment: $0.comment.value, type: type)
+      return Share(name: $0.name, comment: $0.comment, type: type)
     }
   }
 

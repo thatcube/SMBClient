@@ -153,10 +153,17 @@ enum DCERPC {
     let reserved: UInt8
     let stub: Data
 
-    init(data: Data) {
-      let reader = ByteReader(data)
+    init(data: Data) throws {
+      guard data.count >= 24 else { throw NetShareEnumResponse.DecodeError.invalidResponse }
+      let reader = ByteReader(Data(data))
 
       commonFields = reader.read()
+      guard commonFields.version == 5, commonFields.packetType == PacketType.response.rawValue,
+            commonFields.flags.contains([.firstFragment, .lastFragment]),
+            commonFields.dataRepresentation == 0x10, commonFields.authLength == 0,
+            Int(commonFields.fragLength) == data.count else {
+        throw NetShareEnumResponse.DecodeError.invalidResponse
+      }
       allocHint = reader.read()
       contextID = reader.read()
       cancelCount = reader.read()

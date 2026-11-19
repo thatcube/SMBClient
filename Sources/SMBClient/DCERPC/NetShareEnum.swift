@@ -69,25 +69,6 @@ struct WStr {
     terminator = 0
   }
 
-  init(referentID: UInt32, byteReader: ByteReader) {
-    self.referentID = referentID
-
-    maxCount = byteReader.read()
-    offset = byteReader.read()
-    actualCount = byteReader.read()
-
-    let valueCount = Int(actualCount) * 2
-    valueData = byteReader.read(count: valueCount)
-    if valueCount % 4 != 0 {
-      terminator = byteReader.read()
-    } else {
-      terminator = 0
-    }
-
-    let valueData = Data(valueData)[0..<valueData.count - 2]
-    value = String(data: valueData, encoding: .utf16LittleEndian) ?? valueData.hex
-  }
-
   func encoded() -> Data {
     var data = Data()
     data += referentID
@@ -126,63 +107,66 @@ struct NDRLong {
 }
 
 struct NetShareEnumResponse {
-  let level: UInt32
-  let shareCtr: UInt32
-  let netShareCtr: NetShareCtr
-  let shareInfo1: NetShareInfo1
-  let padding: Data
-  let totalEntries: UInt32
-  let resumeHandle: UInt32
-  let status: UInt32
-
-  init(data: Data) {
-    let reader = ByteReader(data)
-
-    level = reader.read()
-    shareCtr = reader.read()
-    netShareCtr = NetShareCtr(
-      refferentID: reader.read(),
-      count: reader.read()
-    )
-    shareInfo1 = NetShareInfo1(byteReader: reader)
-    padding = reader.read(count: reader.offset % 4 == 0 ? 0 : 4 - reader.offset % 4)
-    totalEntries = reader.read()
-    resumeHandle = reader.read()
-    status = reader.read()
+  enum DecodeError: Error {
+    case invalidResponse
+    case serverStatus(UInt32)
   }
 
-  struct NetShareCtr {
-    let refferentID: UInt32
-    let count: UInt32
-  }
+  let shares: [ShareInfo1]
 
-  struct NetShareInfo1 {
-    let refferentID: UInt32
-    let count: UInt32
-    let shareInfo: [ShareInfo1]
-
-    init(byteReader: ByteReader) {
-      refferentID = byteReader.read()
-      count = byteReader.read()
-      shareInfo = (0..<count)
-        .map { _ in
-          let nameRefferentID: UInt32 = byteReader.read()
-          let type: UInt32 = byteReader.read()
-          let commentRefferentID: UInt32 = byteReader.read()
-          return (nameRefferentID, type, commentRefferentID)
-        }
-        .map { (nameRefferentID, type, commentRefferentID) in
-          let name = WStr(referentID: nameRefferentID, byteReader: byteReader)
-          let comment = WStr(referentID: commentRefferentID, byteReader: byteReader)
-          return ShareInfo1(name: name, type: type, comment: comment)
-        }
+  init(data: Data) throws {
+    let reader = ByteReader(Data(data))
+    func word() throws -> UInt32 {
+      guard reader.availableBytes >= 4 else { throw DecodeError.invalidResponse }
+      return reader.read()
     }
+    func string() throws -> String {
+      let maximum = try word()
+      guard try word() == 0 else { throw DecodeError.invalidResponse }
+      let count = try word()
+      guard count > 0, count <= maximum, count <= reader.availableBytes / 2 else {
+        throw DecodeError.invalidResponse
+      }
+      let bytes = reader.read(count: Int(count) * 2)
+      let padding = (4 - reader.offset % 4) % 4
+      guard padding <= reader.availableBytes, bytes.suffix(2) == Data([0, 0]),
+            let value = String(data: bytes.dropLast(2), encoding: .utf16LittleEndian) else {
+        throw DecodeError.invalidResponse
+      }
+      _ = reader.read(count: padding)
+      return value
+    }
+
+    guard try word() == 1, try word() == 1 else { throw DecodeError.invalidResponse }
+    var entries: [(UInt32, UInt32, UInt32)] = []
+    if try word() != 0 {
+      let count = try word()
+      if try word() != 0 {
+        guard try word() == count, count <= reader.availableBytes / 12 else {
+          throw DecodeError.invalidResponse
+        }
+        for _ in 0..<count {
+          entries.append((try word(), try word(), try word()))
+        }
+      } else if count != 0 {
+        throw DecodeError.invalidResponse
+      }
+    }
+    shares = try entries.map { name, type, comment in
+      guard name != 0 else { throw DecodeError.invalidResponse }
+      return try ShareInfo1(name: string(), type: type, comment: comment == 0 ? "" : string())
+    }
+    _ = try word() // TotalEntries
+    if try word() != 0 { _ = try word() } // Optional resume handle
+    let status = try word()
+    guard status == 0 else { throw DecodeError.serverStatus(status) }
+    guard reader.availableBytes == 0 else { throw DecodeError.invalidResponse }
   }
 
   struct ShareInfo1 {
-    let name: WStr
+    let name: String
     let type: UInt32
-    let comment: WStr
+    let comment: String
 
     enum ShareType {
       static let diskTree: UInt32 = 0x00000000
