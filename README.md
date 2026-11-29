@@ -59,6 +59,8 @@ print(shares.map { $0.name })
 
 ### Connect to a share drive
 
+On an authenticated, unencrypted SMB 3.1.1 session, the client signs the share connection request even when session-wide signing is optional. This also applies when listing shares over `IPC$`.
+
 ```swift
 try await client.connectShare("Public")
 ```

@@ -195,8 +195,9 @@ public class Session {
     let response1Data = try await connection.send(request1Data)
     let response1 = SessionSetup.Response(data: response1Data)
 
+    let anonymousLogin = (username ?? "").isEmpty && (password ?? "").isEmpty
     guard NTStatus(response1.header.status) == .moreProcessingRequired else {
-      sessionId = response1.header.sessionId
+      recordSessionIdentity(response1, anonymousLogin: anonymousLogin)
       return response1
     }
 
@@ -215,7 +216,6 @@ public class Session {
       signingKey: sessionKey
     )
 
-    isAnonymous = (username ?? "").isEmpty && (password ?? "").isEmpty
     self.signingKey = sessionKey
 
     // The final SESSION_SETUP request must NOT carry the SMB2 SIGNED flag or a
@@ -242,28 +242,14 @@ public class Session {
     // SUCCESS response is NOT folded into the pre-auth hash.
     updatePreauth(request2Data)
 
-    if isSMB3 && !isAnonymous {
+    if isSMB3 && !anonymousLogin {
       deriveKeys(sessionKey: sessionKey)
     }
 
     let response2Data = try await connection.send(request2Data)
     let response2 = SessionSetup.Response(data: response2Data)
 
-    sessionId = response2.header.sessionId
-
-    // A guest or null (anonymous) session has no cryptographically valid session
-    // key: the server never verified a password, so the signing/encryption keys
-    // we derived from the random NTLM ExportedSessionKey do not match the
-    // server's. Per MS-SMB2 3.2.5.3.1 the client MUST NOT sign or encrypt such a
-    // session. Detect this from the server's SessionFlags response rather than an
-    // empty username, because callers routinely log in with the literal user
-    // name "guest" (non-empty) yet are still mapped to a guest session. Signing
-    // or encrypting anyway makes the server drop the connection on the first
-    // request after SESSION_SETUP (e.g. TREE_CONNECT).
-    if response2.sessionFlags.contains(.guest) || response2.sessionFlags.contains(.nullSession) {
-      isAnonymous = true
-      isGuestSession = true
-    }
+    recordSessionIdentity(response2, anonymousLogin: anonymousLogin)
 
     // Enable encryption when AES-GCM was negotiated (satisfies "encrypt = required"),
     // but never for a guest/null session whose derived keys are not valid.
@@ -276,6 +262,13 @@ public class Session {
     }
 
     return response2
+  }
+
+  private func recordSessionIdentity(_ response: SessionSetup.Response, anonymousLogin: Bool) {
+    sessionId = response.header.sessionId
+    // A server can grant guest access even when the caller supplied a username.
+    isGuestSession = !response.sessionFlags.intersection([.guest, .nullSession]).isEmpty
+    isAnonymous = anonymousLogin || isGuestSession
   }
 
   @discardableResult
@@ -849,9 +842,9 @@ public class Session {
 
         header.nextCommand = UInt32(body.count)
 
-        packet += sign(header.encoded() + payload + alignment)
+        packet += try sign(header.encoded() + payload + alignment)
       } else {
-        packet += sign(data + alignment)
+        packet += try sign(data + alignment)
       }
 
       index += 1
@@ -900,7 +893,7 @@ public class Session {
   }
 
   private func send(_ packets: Data...) async throws -> Data {
-    let packet = packets.enumerated().reduce(into: Data()) {
+    let packet = try packets.enumerated().reduce(into: Data()) {
       let alignment = Data(count: 8 - $1.element.count % 8)
       if $1.offset < packets.count - 1 {
         let packet = $1.element + alignment
@@ -909,37 +902,47 @@ public class Session {
 
         header.nextCommand = UInt32(packet.count)
 
-        $0 += sign(header.encoded() + payload + alignment)
+        $0 += try sign(header.encoded() + payload + alignment)
       } else {
-        $0 += sign($1.element + alignment)
+        $0 += try sign($1.element + alignment)
       }
     }
     return try await connection.send(maybeEncrypt(packet))
   }
 #endif
 
-  private func sign(_ packet: Data) -> Data {
+  private func sign(_ packet: Data) throws -> Data {
+    try Self.sign(packet, dialect: dialect, signingRequired: signingRequired,
+                  isAnonymous: isAnonymous, encrypting: shouldEncrypt,
+                  key: isSMB3 ? signingKeyDerived : signingKey)
+  }
+
+  static func sign(_ packet: Data, dialect: Negotiate.Dialects, signingRequired: Bool,
+                   isAnonymous: Bool, encrypting: Bool, key: Data?) throws -> Data {
     // Encrypted messages are authenticated by AES-GCM; do not also sign them.
-    guard !shouldEncrypt else { return packet }
-    guard signingRequired, !isAnonymous else { return packet }
+    guard !encrypting, !isAnonymous, signingRequired || dialect == .smb311 else { return packet }
 
     var header = Header(data: packet[..<64])
+    // MS-SMB2 3.2.4.2.4: a plaintext authenticated 3.1.1 TREE_CONNECT must
+    // be signed even if neither peer requires signing for the whole session.
+    guard signingRequired || header.command == Header.Command.treeConnect.rawValue else { return packet }
+    guard let key else { throw SigningError.missingSigningKey }
     let payload = packet[64...]
 
     header.flags = header.flags.union(.signed)
     header.signature = Data(count: 16)
 
-    if isSMB3, let key = signingKeyDerived {
-      let signature = Data(Crypto.aesCMAC(key: key, data: header.encoded() + payload).prefix(16))
-      header.signature = signature
-      return header.encoded() + payload
-    } else if let signingKey {
-      let signature = Crypto.hmacSHA256(key: signingKey, data: header.encoded() + payload)[..<16]
-      header.signature = Data(signature)
-      return header.encoded() + payload
-    } else {
-      return packet
+    switch dialect {
+    case .smb300, .smb302, .smb311:
+      header.signature = Data(Crypto.aesCMAC(key: key, data: header.encoded() + payload).prefix(16))
+    case .smb202, .smb210:
+      header.signature = Data(Crypto.hmacSHA256(key: key, data: header.encoded() + payload).prefix(16))
     }
+    return header.encoded() + payload
+  }
+
+  enum SigningError: Error {
+    case missingSigningKey
   }
 
   // MARK: - SMB3 helpers

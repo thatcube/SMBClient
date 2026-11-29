@@ -9,6 +9,38 @@ final class SMB3CryptoTests: XCTestCase {
   // Key = 2b7e151628aed2a6abf7158809cf4f3c
   private let cmacKey = Data("2b7e151628aed2a6abf7158809cf4f3c")!
 
+  func testOptionalSigningAuthenticatesPlaintextSMB311TreeConnect() throws {
+    for path in [#"\\server\IPC$"#, #"\\server\Disk"#] {
+      let request = TreeConnect.Request(messageId: 7, sessionId: 23, path: path)
+      let wire = try Session.sign(request.encoded(), dialect: .smb311, signingRequired: false,
+                                  isAnonymous: false, encrypting: false, key: cmacKey)
+      let expected = TreeConnect.Request(headerFlags: .signed, messageId: 7, sessionId: 23, path: path).encoded()
+      var header = Header(data: wire.prefix(64))
+      XCTAssertEqual(header.signature, Crypto.aesCMAC(key: cmacKey, data: expected))
+      header.signature = Data(count: 16)
+      XCTAssertEqual(header.encoded() + wire.dropFirst(64), expected)
+    }
+  }
+
+  func testTreeConnectSigningExceptionsAndOptionalUnrelatedRequests() throws {
+    let tree = TreeConnect.Request(messageId: 7, sessionId: 23, path: #"\\server\Disk"#).encoded()
+    let echo = Echo.Request(messageId: 8, sessionId: 23).encoded()
+    for (packet, dialect, anonymous, encrypted): (Data, Negotiate.Dialects, Bool, Bool) in [
+      (tree, .smb311, true, false), (tree, .smb311, false, true),
+      (tree, .smb302, false, false), (echo, .smb311, false, false)
+    ] {
+      XCTAssertEqual(try Session.sign(packet, dialect: dialect, signingRequired: false,
+                                      isAnonymous: anonymous, encrypting: encrypted, key: nil), packet)
+    }
+    let signedEcho = try Session.sign(echo, dialect: .smb311, signingRequired: true,
+                                      isAnonymous: false, encrypting: false, key: cmacKey)
+    XCTAssertTrue(Header(data: signedEcho.prefix(64)).flags.contains(.signed))
+    XCTAssertThrowsError(try Session.sign(tree, dialect: .smb311, signingRequired: false,
+                                         isAnonymous: false, encrypting: false, key: nil)) { error in
+      XCTAssertEqual(error as? Session.SigningError, .missingSigningKey)
+    }
+  }
+
   func testAESCMACEmptyMessage() {
     // Mlen = 0
     let mac = Crypto.aesCMAC(key: cmacKey, data: Data())
